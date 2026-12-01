@@ -24,6 +24,7 @@ components: sinks: mqtt: {
 					enum: ["json", "text"]
 				}
 			}
+			proxy: enabled:   true
 			request: enabled: false
 			tls: {
 				enabled:                true

@@ -1,6 +1,8 @@
+use percent_encoding::percent_decode_str;
 use rand::RngExt;
-use rumqttc::{MqttOptions, QoS, TlsConfiguration, Transport};
+use rumqttc::{MqttOptions, Proxy, ProxyAuth, ProxyType, QoS, TlsConfiguration, Transport};
 use snafu::ResultExt;
+use url::Url;
 use vector_lib::codecs::JsonSerializerConfig;
 
 use crate::{
@@ -9,10 +11,10 @@ use crate::{
         ConfigurationError, ConfigurationSnafu, MqttCommonConfig, MqttConnector, MqttError,
         TlsSnafu,
     },
-    config::{AcknowledgementsConfig, Input, SinkConfig, SinkContext, ValidatedSink},
+    config::{AcknowledgementsConfig, Input, ProxyConfig, SinkConfig, SinkContext, ValidatedSink},
     sinks::{Healthcheck, VectorSink, mqtt::sink::MqttSink, prelude::*},
     template::{ConfinementConfig, Template},
-    tls::MaybeTlsSettings,
+    tls::{MaybeTlsSettings, TlsSettings},
 };
 
 /// Configuration for the `mqtt` sink
@@ -159,10 +161,10 @@ impl ValidatedSink for MqttSinkConfig {
     async fn build(
         &self,
         validated: &ValidatedMqttSink,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
         let ValidatedMqttSink { topic } = validated.clone();
-        let connector = self.build_connector()?;
+        let connector = self.build_connector(cx.proxy())?;
         let sink = MqttSink::new(self, topic, connector.clone())?;
         Ok((
             VectorSink::from_event_streamsink(sink),
@@ -172,7 +174,7 @@ impl ValidatedSink for MqttSinkConfig {
 }
 
 impl MqttSinkConfig {
-    fn build_connector(&self) -> Result<MqttConnector, MqttError> {
+    fn build_connector(&self, proxy: &ProxyConfig) -> Result<MqttConnector, MqttError> {
         let client_id = self.common.client_id.clone().unwrap_or_else(|| {
             let hash = rand::rng()
                 .sample_iter(&rand_distr::Alphanumeric)
@@ -224,8 +226,99 @@ impl MqttSinkConfig {
                 alpn: Some(alpn),
             }));
         }
+        if let Some(proxy) = build_proxy(proxy, &self.common.host, self.common.port, tls.tls())
+            .context(ConfigurationSnafu)?
+        {
+            options.set_proxy(proxy);
+        }
         Ok(MqttConnector::new(options))
     }
+}
+
+/// Selects the proxy for the broker connection from Vector's standard `proxy` settings: the
+/// `https` proxy when the broker connection uses TLS, the `http` proxy otherwise. The broker is
+/// reached through an HTTP `CONNECT` tunnel, so broker TLS stays end-to-end. Proxy behavior
+/// matches the `http` sink's (`lib/vector-http/src/connector.rs`).
+fn build_proxy(
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+    tls: Option<&TlsSettings>,
+) -> Result<Option<Proxy>, ConfigurationError> {
+    if !proxy.enabled
+        || proxy.no_proxy.matches(host)
+        || proxy.no_proxy.matches(&format!("{host}:{port}"))
+    {
+        return Ok(None);
+    }
+    let Some(endpoint) = (if tls.is_some() {
+        &proxy.https
+    } else {
+        &proxy.http
+    }) else {
+        return Ok(None);
+    };
+    // Messages never include `endpoint`, it may carry proxy credentials.
+    let invalid = |reason: &str| ConfigurationError::InvalidProxy {
+        reason: reason.to_owned(),
+    };
+    let url = Url::parse(endpoint).map_err(|_| invalid("proxy endpoint is not a valid URL"))?;
+    let ty = match url.scheme() {
+        "http" => ProxyType::Http,
+        "https" => ProxyType::Https(
+            proxy_tls(tls)
+                .map_err(|()| invalid("could not load platform root certificates for the proxy"))?,
+        ),
+        _ => {
+            return Err(invalid(
+                "only `http://` and `https://` proxy endpoints are supported",
+            ));
+        }
+    };
+    let addr = url
+        .host_str()
+        .ok_or_else(|| invalid("proxy endpoint has no host"))?
+        .to_owned();
+    let decode = |part: &str| {
+        percent_decode_str(part)
+            .decode_utf8()
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|_| invalid("proxy credentials are not valid UTF-8"))
+    };
+    // Like the `http` sink, credentials are only sent when the URL has a password.
+    let auth = match url.password() {
+        None => ProxyAuth::None,
+        Some(password) => ProxyAuth::Basic {
+            username: decode(url.username())?,
+            password: decode(password)?,
+        },
+    };
+    Ok(Some(Proxy {
+        ty,
+        auth,
+        addr,
+        port: url
+            .port_or_known_default()
+            .ok_or_else(|| invalid("proxy endpoint has no port"))?,
+    }))
+}
+
+/// TLS to an `https://` proxy uses the sink's `tls` settings, like the `http` sink: a configured
+/// `ca_file` replaces the platform roots, and the client certificate is presented to the proxy.
+fn proxy_tls(tls: Option<&TlsSettings>) -> Result<TlsConfiguration, ()> {
+    let ca: Vec<u8> = tls
+        .map(|tls| tls.authorities_pem().flatten().collect())
+        .unwrap_or_default();
+    if ca.is_empty() {
+        // shortcut: without a `ca_file` no client certificate is sent to the proxy, since rumqttc's
+        // platform-root config has no client auth; build a rustls `ClientConfig` if a user needs it.
+        return TlsConfiguration::try_default_rustls().map_err(|_| ());
+    }
+    Ok(TlsConfiguration::Simple {
+        ca,
+        client_auth: tls.and_then(TlsSettings::identity_pem),
+        alpn: None,
+    })
 }
 
 #[cfg(test)]
@@ -233,6 +326,105 @@ mod test {
     use super::*;
     use crate::config::ValidatedSink;
     use crate::template::{ConfinementConfig, Template};
+
+    fn proxy_config(http: Option<&str>, https: Option<&str>) -> ProxyConfig {
+        ProxyConfig {
+            http: http.map(Into::into),
+            https: https.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    fn tls_on() -> TlsSettings {
+        TlsSettings::from_options(None).unwrap()
+    }
+
+    #[test]
+    fn proxy_picked_by_broker_tls() {
+        let config = proxy_config(Some("http://plain:3128"), Some("http://secure:3129"));
+        let plain = build_proxy(&config, "broker", 1883, None).unwrap().unwrap();
+        assert_eq!((plain.addr.as_str(), plain.port), ("plain", 3128));
+        let secure = build_proxy(&config, "broker", 8883, Some(&tls_on()))
+            .unwrap()
+            .unwrap();
+        assert_eq!((secure.addr.as_str(), secure.port), ("secure", 3129));
+        assert!(matches!(secure.auth, ProxyAuth::None));
+    }
+
+    #[test]
+    fn proxy_basic_auth_is_decoded() {
+        let config = proxy_config(Some("http://us%40er:p%3Ass@proxy"), None);
+        let proxy = build_proxy(&config, "broker", 1883, None).unwrap().unwrap();
+        assert_eq!(proxy.port, 80);
+        assert!(matches!(
+            proxy.auth,
+            ProxyAuth::Basic { ref username, ref password } if username == "us@er" && password == "p:ss"
+        ));
+    }
+
+    #[test]
+    fn proxy_skipped_when_disabled_unset_or_bypassed() {
+        let mut config = proxy_config(Some("http://proxy:3128"), None);
+        assert!(
+            build_proxy(&config, "broker", 1883, Some(&tls_on()))
+                .unwrap()
+                .is_none()
+        );
+        config.no_proxy = "broker".into();
+        assert!(
+            build_proxy(&config, "broker", 1883, None)
+                .unwrap()
+                .is_none()
+        );
+        config = proxy_config(Some("http://proxy:3128"), None);
+        config.enabled = false;
+        assert!(
+            build_proxy(&config, "broker", 1883, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn proxy_https_endpoint_uses_tls() {
+        let config = proxy_config(None, Some("https://proxy"));
+        let proxy = build_proxy(&config, "broker", 8883, Some(&tls_on()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proxy.port, 443);
+        assert!(matches!(proxy.ty, ProxyType::Https(_)));
+    }
+
+    #[test]
+    fn proxy_auth_requires_password() {
+        let config = proxy_config(Some("http://user@proxy:3128"), None);
+        let proxy = build_proxy(&config, "broker", 1883, None).unwrap().unwrap();
+        assert!(matches!(proxy.auth, ProxyAuth::None));
+    }
+
+    #[test]
+    fn proxy_https_endpoint_trusts_sink_ca_file() {
+        let tls = TlsSettings::from_options(Some(&crate::tls::TlsConfig {
+            ca_file: Some(crate::tls::TEST_PEM_CA_PATH.into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let config = proxy_config(None, Some("https://proxy:3129"));
+        let proxy = build_proxy(&config, "broker", 8883, Some(&tls))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            proxy.ty,
+            ProxyType::Https(TlsConfiguration::Simple { ref ca, .. }) if !ca.is_empty()
+        ));
+    }
+
+    #[test]
+    fn proxy_rejects_unknown_scheme_without_leaking_credentials() {
+        let config = proxy_config(None, Some("socks5://user:secret@proxy:1080"));
+        let err = build_proxy(&config, "broker", 8883, Some(&tls_on())).unwrap_err();
+        assert!(!err.to_string().contains("secret"));
+    }
 
     #[test]
     fn generate_config() {
