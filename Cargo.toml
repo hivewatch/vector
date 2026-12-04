@@ -862,6 +862,7 @@ transforms-logs = [
   "transforms-dedupe",
   "transforms-delay",
   "transforms-filter",
+  "transforms-graphql_pacs_router",
   "transforms-window",
   "transforms-log_to_metric",
   "transforms-lua",
@@ -892,6 +893,7 @@ transforms-aws_ec2_metadata = []
 transforms-dedupe = ["transforms-impl-dedupe"]
 transforms-delay = []
 transforms-filter = []
+transforms-graphql_pacs_router = []
 transforms-incremental_to_absolute = []
 transforms-window = []
 transforms-log_to_metric = []
